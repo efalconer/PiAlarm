@@ -23,6 +23,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Volume mode: hold Snooze this long to enter it, step size per press,
+# and how long it stays on screen with no volume change before exiting.
+VOLUME_HOLD_TIME = 0.8
+VOLUME_STEP = 0.1
+VOLUME_TIMEOUT_SECONDS = 5.0
+
 
 class PiAlarm:
     """Main application controller."""
@@ -44,6 +50,8 @@ class PiAlarm:
         self._forecast_page = 0  # 0=off, 1=hourly, 2=5-day
         self._showing_message = False
         self._music_mode = False
+        self._volume_mode = False
+        self._volume_until: float = 0
         self._no_messages_until: float = 0
         self._review_mode = False
         self._review_messages: list = []
@@ -94,6 +102,9 @@ class PiAlarm:
         if not self.audio_service.initialize():
             logger.warning("Audio service failed to initialize")
 
+        # Restore saved volume (defaults to full if never set)
+        self.audio_service.set_volume(self.config.volume)
+
         # Initialize display
         if not self.display.initialize():
             logger.warning("Display failed to initialize")
@@ -110,6 +121,12 @@ class PiAlarm:
         self.button_handler.set_callback(Button.FORECAST, self._on_forecast)
         self.button_handler.set_callback(Button.MESSAGES, self._on_messages)
         self.button_handler.set_callback(Button.MUSIC, self._on_music)
+
+        # Hold Snooze in music mode to enter volume mode (fires once,
+        # never repeats while held, and never also fires the short press)
+        self.button_handler.set_hold_callback(
+            Button.SNOOZE, self._on_snooze_hold, hold_time=VOLUME_HOLD_TIME
+        )
 
         # Fetch initial weather
         self.weather_service.fetch_current()
@@ -129,13 +146,62 @@ class PiAlarm:
         logger.info("PiAlarm shutdown complete")
 
     def _on_snooze(self) -> None:
-        """Handle snooze button press."""
+        """Handle snooze button press — exits volume mode, otherwise snoozes."""
         logger.info("Snooze button pressed")
+        if self._volume_mode:
+            self._exit_volume_mode()
+            return
         self.alarm_service.snooze()
+
+    def _on_snooze_hold(self) -> None:
+        """Handle holding Snooze (~0.8s). In music mode with no alarm
+        active, enter volume mode (fires once, does not repeat). While
+        an alarm is active, a hold snoozes exactly like a short press.
+        Outside music mode with no alarm, a hold does nothing."""
+        if self.alarm_service.is_alarm_active:
+            logger.info("Snooze held — snoozing alarm")
+            self.alarm_service.snooze()
+            return
+        if self._music_mode:
+            self._enter_volume_mode()
+
+    def _enter_volume_mode(self) -> None:
+        """Enter volume mode and show the current volume."""
+        if not self._music_mode or self.alarm_service.is_alarm_active:
+            return
+        self._volume_mode = True
+        self._volume_until = time.monotonic() + VOLUME_TIMEOUT_SECONDS
+        logger.info(f"Volume mode — {int(self.audio_service.get_volume() * 100)}%")
+        self._update_volume_display()
+
+    def _exit_volume_mode(self) -> None:
+        """Exit volume mode (music keeps playing)."""
+        if self._volume_mode:
+            logger.info("Exiting volume mode")
+        self._volume_mode = False
+
+    def _change_volume(self, delta: float) -> None:
+        """Step the volume, persist it, and reset the volume-mode timeout."""
+        new_volume = self.audio_service.change_volume(delta)
+        self.config.set("volume", new_volume)
+        self._volume_until = time.monotonic() + VOLUME_TIMEOUT_SECONDS
+        logger.info(f"Volume set to {int(new_volume * 100)}%")
+        self._update_volume_display()
 
     def _on_dismiss(self) -> None:
         """Handle dismiss button press — always returns to main screen."""
         logger.info("Dismiss button pressed")
+        if self._volume_mode:
+            # Exit volume mode only; music keeps playing.
+            self._exit_volume_mode()
+            self._forecast_page = 0
+            self._showing_message = False
+            self._no_messages_until = 0
+            self._review_mode = False
+            self._review_messages = []
+            self._review_index = 0
+            self.display.clear_message()
+            return
         if self._music_mode:
             self.audio_service.stop()
             self._music_mode = False
@@ -150,7 +216,12 @@ class PiAlarm:
         self.display.clear_message()
 
     def _on_forecast(self) -> None:
-        """Handle forecast button press - cycle forecast pages, or previous track in music mode."""
+        """Handle forecast button press - volume down in volume mode,
+        otherwise cycle forecast pages, or previous track in music mode."""
+        if self._volume_mode:
+            logger.info("Forecast button pressed — volume down")
+            self._change_volume(-VOLUME_STEP)
+            return
         if self._music_mode:
             logger.info("Forecast button pressed — previous track")
             self.audio_service.previous_track()
@@ -199,7 +270,12 @@ class PiAlarm:
         self.display.show_5day_forecast(days_data)
 
     def _on_messages(self) -> None:
-        """Handle messages button press - next track in music mode, otherwise cycle messages."""
+        """Handle messages button press - volume up in volume mode,
+        otherwise next track in music mode, otherwise cycle messages."""
+        if self._volume_mode:
+            logger.info("Messages button pressed — volume up")
+            self._change_volume(VOLUME_STEP)
+            return
         if self._music_mode:
             logger.info("Messages button pressed — next track")
             self.audio_service.next_track()
@@ -254,6 +330,7 @@ class PiAlarm:
             return
         self._forecast_page = 0
         self._showing_message = False
+        self._volume_mode = False
         self._music_mode = True
         self.audio_service.play_playlist(tracks, start_index=0)
         logger.info(f"Music player started with {len(tracks)} track(s)")
@@ -264,7 +341,18 @@ class PiAlarm:
         track_num, total_tracks = self.audio_service.playlist_position
         elapsed_ms = self.audio_service.get_position_ms()
         duration_ms = self.audio_service.get_track_duration_ms()
-        self.display.show_music_player(track_name, track_num, total_tracks, elapsed_ms, duration_ms)
+        self.display.show_music_player(
+            track_name,
+            track_num,
+            total_tracks,
+            elapsed_ms,
+            duration_ms,
+            volume=self.audio_service.get_volume(),
+        )
+
+    def _update_volume_display(self) -> None:
+        """Update display while in volume mode."""
+        self.display.show_volume(self.audio_service.get_volume())
 
     def _update_display(self) -> None:
         """Update display with current data."""
@@ -273,6 +361,7 @@ class PiAlarm:
             self._forecast_page = 0
             self._showing_message = False
             self._music_mode = False
+            self._volume_mode = False
             self._review_mode = False
             self._review_messages = []
             self._review_index = 0
@@ -285,6 +374,16 @@ class PiAlarm:
             # Exit music mode automatically when the playlist finishes
             if not self.audio_service.is_playlist_mode and not self.audio_service.has_active_playback():
                 self._music_mode = False
+                self._volume_mode = False
+            elif self._volume_mode:
+                # Volume mode: exit on timeout, otherwise show the volume
+                # screen instead of the Now Playing screen.
+                if time.monotonic() >= self._volume_until:
+                    self._exit_volume_mode()
+                    self._update_music_display()
+                else:
+                    self._update_volume_display()
+                return
             else:
                 self._update_music_display()
                 return

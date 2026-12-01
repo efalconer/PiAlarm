@@ -105,8 +105,14 @@ class Display(ABC):
         total_tracks: int,
         elapsed_ms: int,
         duration_ms: int | None = None,
+        volume: float | None = None,
     ) -> None:
         """Display music player screen with track info and progress."""
+        pass
+
+    @abstractmethod
+    def show_volume(self, volume: float) -> None:
+        """Display a dedicated volume screen (0.0-1.0)."""
         pass
 
 
@@ -184,11 +190,20 @@ class ConsoleDisplay(Display):
         total_tracks: int,
         elapsed_ms: int,
         duration_ms: int | None = None,
+        volume: float | None = None,
     ) -> None:
         elapsed_s = elapsed_ms // 1000
         elapsed_str = f"{elapsed_s // 60}:{elapsed_s % 60:02d}"
         suffix = f" / {duration_ms // 1000 // 60}:{(duration_ms // 1000) % 60:02d}" if duration_ms else ""
-        print(f"\r[Music] {track_name} ({track_num}/{total_tracks}) {elapsed_str}{suffix}", end="", flush=True)
+        vol_str = f" Vol {int(volume * 100)}%" if volume is not None else ""
+        print(f"\r[Music] {track_name} ({track_num}/{total_tracks}) {elapsed_str}{suffix}{vol_str}", end="", flush=True)
+
+    def show_volume(self, volume: float) -> None:
+        """Display a dedicated volume screen."""
+        pct = int(volume * 100)
+        filled = int(volume * 20)
+        bar = "#" * filled + "-" * (20 - filled)
+        print(f"\n[Volume] Vol {pct}% [{bar}]", flush=True)
 
 
 class WaveshareOLED(Display):
@@ -759,6 +774,7 @@ class WaveshareOLED(Display):
         total_tracks: int,
         elapsed_ms: int,
         duration_ms: int | None = None,
+        volume: float | None = None,
     ) -> None:
         """Display music player screen with track info and progress."""
         if not self._device:
@@ -781,6 +797,17 @@ class WaveshareOLED(Display):
         with canvas(self._device) as draw:
             # Header row
             draw.text((0, 0), "Now Playing", font=self._font_tiny, fill="white")
+
+            # Volume, right-aligned on the header row
+            if volume is not None:
+                vol_text = f"Vol {int(volume * 100)}%"
+                vol_bbox = draw.textbbox((0, 0), vol_text, font=self._font_tiny)
+                draw.text(
+                    (self.WIDTH - (vol_bbox[2] - vol_bbox[0]), 0),
+                    vol_text,
+                    font=self._font_tiny,
+                    fill="white",
+                )
 
             # Track name — truncate to fit 128px width using the small font
             # Measure and shorten until it fits
@@ -826,6 +853,40 @@ class WaveshareOLED(Display):
             # Button hints
             draw.text((0, 55), "< Prev", font=self._font_tiny, fill="white")
             draw.text((88, 55), "Next >", font=self._font_tiny, fill="white")
+
+    def show_volume(self, volume: float) -> None:
+        """Display a dedicated volume screen: big percent plus a bar."""
+        if not self._device:
+            return
+
+        from luma.core.render import canvas
+
+        pct = int(volume * 100)
+        vol_text = f"Vol {pct}%"
+
+        with canvas(self._device) as draw:
+            # Header row
+            draw.text((0, 0), "Volume", font=self._font_tiny, fill="white")
+
+            # Big percentage, centred
+            bbox = draw.textbbox((0, 0), vol_text, font=self._font_time)
+            text_w = bbox[2] - bbox[0]
+            draw.text(((self.WIDTH - text_w) // 2, 12), vol_text, font=self._font_time, fill="white")
+
+            # Volume bar
+            bar_x, bar_y, bar_w, bar_h = 4, 42, 120, 6
+            draw.rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + bar_h], outline="white")
+            inner_w = bar_w - 2
+            fill_w = int(max(0.0, min(1.0, volume)) * inner_w)
+            if fill_w > 0:
+                draw.rectangle(
+                    [bar_x + 1, bar_y + 1, bar_x + 1 + fill_w, bar_y + bar_h - 1],
+                    fill="white",
+                )
+
+            # Button hints
+            draw.text((0, 55), "< Down", font=self._font_tiny, fill="white")
+            draw.text((88, 55), "Up >", font=self._font_tiny, fill="white")
 
     def clear_message(self) -> None:
         """Clear message display and return to normal mode."""

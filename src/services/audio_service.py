@@ -274,10 +274,16 @@ class AudioService:
         return self._current_file is not None
 
     def set_volume(self, volume: float) -> None:
-        """Set playback volume (0.0 to 1.0)."""
-        self._volume = max(0.0, min(1.0, volume))
+        """Set playback volume (0.0 to 1.0). Rounded to 2 decimals so
+        repeated 0.1 steps land cleanly (e.g. 40%, not 39%)."""
+        self._volume = round(max(0.0, min(1.0, volume)), 2)
         if self._initialized:
             pygame.mixer.music.set_volume(self._volume)
+
+    def change_volume(self, delta: float) -> float:
+        """Step the volume by delta (clamped 0.0-1.0). Returns the new volume."""
+        self.set_volume(self._volume + delta)
+        return self._volume
 
     def get_volume(self) -> float:
         """Get current volume level."""

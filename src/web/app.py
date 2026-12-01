@@ -304,6 +304,20 @@ def previous_track():
     return redirect(url_for("now_playing"))
 
 
+@app.route("/music/volume", methods=["POST"])
+def set_volume():
+    """Set playback volume (0-100) from the Now Playing page."""
+    audio_service = get_audio_service()
+    try:
+        volume = int(request.form.get("volume", 100))
+    except (TypeError, ValueError):
+        volume = 100
+    volume = max(0, min(100, volume))
+    audio_service.set_volume(volume / 100.0)
+    get_config().set("volume", volume / 100.0)
+    return redirect(url_for("now_playing"))
+
+
 @app.route("/playlists/new", methods=["GET", "POST"])
 def new_playlist():
     """Create a new playlist."""

@@ -21,6 +21,7 @@ DEFAULT_CONFIG = {
     "display_spi_device": 0,
     "display_gpio_dc": 24,
     "display_gpio_rst": 25,
+    "volume": 1.0,  # Playback volume 0.0-1.0 (music and alarms)
 }
 
 CONFIG_DIR = Path(__file__).parent.parent
@@ -123,6 +124,10 @@ class Config:
     @property
     def alarms_paused(self) -> bool:
         return self._config.get("alarms_paused", False)
+
+    @property
+    def volume(self) -> float:
+        return float(self._config.get("volume", 1.0))
 
 
 # Global config instance
