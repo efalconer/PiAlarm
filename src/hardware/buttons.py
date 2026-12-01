@@ -51,6 +51,21 @@ class ButtonHandler:
         self._press_time: dict[Button, float] = {}
         self._hold_fired: dict[Button, bool] = {}
         self._hold_stop: dict[Button, threading.Event] = {}
+        self._pressed: set[Button] = set()
+        # Two-button combo hold (e.g. Snooze + Dismiss = safe shutdown).
+        # While a combo is in progress, the individual holds of its
+        # buttons must not fire and neither button's short press may
+        # fire on release — a cancelled combo is a complete no-op.
+        self._combo_buttons: frozenset[Button] | None = None
+        self._combo_on_start: Callable[[], None] | None = None
+        self._combo_on_complete: Callable[[], None] | None = None
+        self._combo_on_cancel: Callable[[], None] | None = None
+        self._combo_hold_time: float = 3.0
+        self._combo_guard: Callable[[], bool] | None = None
+        self._combo_active: bool = False
+        self._combo_fired: bool = False
+        self._combo_stop: threading.Event | None = None
+        self._combo_suppress: set[Button] = set()
 
     def initialize(self) -> bool:
         """Initialize GPIO for button input."""
@@ -113,13 +128,132 @@ class ButtonHandler:
         self._hold_times[button] = hold_time
         self._hold_repeat[button] = repeat
 
+    def set_combo_hold_callback(
+        self,
+        buttons,
+        on_start: Callable[[], None] | None = None,
+        on_complete: Callable[[], None] | None = None,
+        on_cancel: Callable[[], None] | None = None,
+        hold_time: float = 3.0,
+        guard: Callable[[], bool] | None = None,
+    ) -> None:
+        """Register a two-(or more-)button combo hold.
+
+        When every button in `buttons` is held at the same time,
+        `on_start` fires immediately (so the caller can show a
+        countdown / cancel prompt), `on_complete` fires once they
+        have all been held for `hold_time`, and `on_cancel` fires if
+        any of them is released first. `guard`, if given, is checked
+        when the combo would start — returning False means the combo
+        does not start at all and the buttons behave individually
+        (used to forbid shutdown while an alarm is ringing).
+
+        While a combo is in progress, the individual hold callbacks
+        of its buttons are suppressed, and releasing any combo button
+        never fires its short-press callback.
+        """
+        self._combo_buttons = frozenset(buttons)
+        self._combo_on_start = on_start
+        self._combo_on_complete = on_complete
+        self._combo_on_cancel = on_cancel
+        self._combo_hold_time = hold_time
+        self._combo_guard = guard
+
+    def abort_combo(self) -> None:
+        """Abort an in-progress combo (e.g. an alarm started ringing
+        mid-hold). The combo thread reports the cancel; releases of
+        the combo buttons stay suppressed."""
+        with self._lock:
+            stop_event = self._combo_stop
+        if stop_event is not None:
+            stop_event.set()
+
+    def _start_combo(self) -> None:
+        """Begin combo tracking and fire on_start. Called with the
+        combo buttons all currently pressed."""
+        stop_event = threading.Event()
+        with self._lock:
+            if self._combo_active:
+                return
+            self._combo_active = True
+            self._combo_fired = False
+            self._combo_stop = stop_event
+            self._combo_suppress = set(self._combo_buttons or ())
+        if self._combo_on_start:
+            try:
+                self._combo_on_start()
+            except Exception as e:
+                logger.error(f"Error in combo start callback: {e}")
+        threading.Thread(
+            target=self._combo_loop,
+            args=(stop_event,),
+            daemon=True,
+        ).start()
+
+    def _combo_loop(self, stop_event: threading.Event) -> None:
+        """Wait out the combo hold time, then complete — or cancel
+        if any combo button is released first. Only this thread
+        calls on_complete / on_cancel, exactly once."""
+        deadline = time.monotonic() + self._combo_hold_time
+        while time.monotonic() < deadline:
+            if stop_event.wait(timeout=0.05):
+                self._combo_cancel()
+                return
+            with self._lock:
+                if not self._combo_buttons or not self._combo_buttons <= self._pressed:
+                    self._combo_cancel()
+                    return
+        # Hold time reached — but a release at the same instant wins.
+        if stop_event.is_set():
+            self._combo_cancel()
+            return
+        with self._lock:
+            if not self._combo_buttons or not self._combo_buttons <= self._pressed:
+                self._combo_cancel()
+                return
+            self._combo_fired = True
+            self._combo_active = False
+        if self._combo_on_complete:
+            try:
+                self._combo_on_complete()
+            except Exception as e:
+                logger.error(f"Error in combo complete callback: {e}")
+
+    def _combo_cancel(self) -> None:
+        """Report a cancelled combo once, and clear combo state.
+        The per-button release suppression is kept separately in
+        _combo_suppress, so each button's release still stays a
+        no-op even though the combo is over."""
+        with self._lock:
+            if not self._combo_active:
+                return
+            self._combo_active = False
+            self._combo_stop = None
+        if self._combo_on_cancel:
+            try:
+                self._combo_on_cancel()
+            except Exception as e:
+                logger.error(f"Error in combo cancel callback: {e}")
+
     def _on_button_pressed(self, button: Button) -> None:
         """Record a press and start hold detection."""
         stop_event = threading.Event()
         with self._lock:
+            self._pressed.add(button)
             self._press_time[button] = time.monotonic()
             self._hold_fired[button] = False
             self._hold_stop[button] = stop_event
+            combo_ready = bool(
+                self._combo_buttons
+                and self._combo_buttons <= self._pressed
+                and not self._combo_active
+            )
+        if combo_ready:
+            # Guard runs outside the lock: it may read app state.
+            if self._combo_guard is not None and not self._combo_guard():
+                combo_ready = False
+            if combo_ready:
+                self._start_combo()
         if button in self._hold_callbacks:
             threading.Thread(
                 target=self._hold_loop,
@@ -139,7 +273,21 @@ class ButtonHandler:
             with self._lock:
                 if stop_event.is_set():
                     return
-                self._hold_fired[button] = True
+                # A combo involving this button is in progress (e.g. the
+                # other combo button was pressed while this one was held):
+                # the individual hold must not fire — volume/alarm-nudge
+                # mode must not open while a shutdown countdown is up.
+                # Mark the hold as fired so the release stays a no-op,
+                # then just wait for the release.
+                if self._combo_active and self._combo_buttons and button in self._combo_buttons:
+                    self._hold_fired[button] = True
+                    combo_suppressed = True
+                else:
+                    self._hold_fired[button] = True
+                    combo_suppressed = False
+            if combo_suppressed:
+                stop_event.wait()
+                return
             callback = self._hold_callbacks.get(button)
             if callback:
                 try:
@@ -154,14 +302,29 @@ class ButtonHandler:
                 return
 
     def _on_button_released(self, button: Button) -> None:
-        """Handle release: short press only if the hold never fired."""
+        """Handle release: short press only if the hold never fired
+        and the button was not part of a combo hold (a cancelled
+        combo is a complete no-op — no snooze, no dismiss)."""
         with self._lock:
             stop_event = self._hold_stop.get(button)
             if stop_event is not None:
                 stop_event.set()
+            # Releasing a combo button also stops the combo wait, so
+            # the cancel fires promptly (the loop's pressed-set check
+            # is the backstop).
+            if self._combo_buttons and button in self._combo_buttons:
+                combo_stop = self._combo_stop
+                if combo_stop is not None:
+                    combo_stop.set()
             hold_fired = self._hold_fired.get(button, False)
             press_time = self._press_time.get(button)
+            self._pressed.discard(button)
+            in_combo = button in self._combo_suppress
+            if in_combo:
+                self._combo_suppress.discard(button)
         if press_time is None:
+            return
+        if in_combo:
             return
         if not hold_fired:
             self._handle_press(button)
