@@ -671,8 +671,9 @@ def api_toggle_alarms_pause():
 
 @app.route("/api/forecast")
 def api_forecast():
-    """Get weather forecast."""
+    """Get weather forecast (cached only — never blocks on the API)."""
     weather_service = get_weather_service()
+    weather_service.refresh_forecast_async()
     forecast = weather_service.get_forecast()
     return jsonify([{
         "time": h.time.strftime("%I %p"),

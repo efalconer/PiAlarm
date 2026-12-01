@@ -19,6 +19,10 @@ class AudioService:
 
     def __init__(self):
         self._lock = threading.Lock()
+        # Guards initialize() so it can safely run on a background
+        # thread at startup while play() may also lazily initialise
+        # from the main loop / a button callback.
+        self._init_lock = threading.Lock()
         self._initialized = False
         self._current_file: str | None = None
         self._volume = 1.0
@@ -32,22 +36,28 @@ class AudioService:
         self._metadata_loaded = False
 
     def initialize(self) -> bool:
-        """Initialize pygame mixer for audio playback."""
-        if self._initialized:
-            return True
+        """Initialize pygame mixer for audio playback.
 
-        # Force SDL to use ALSA so it routes through the dmix chain in
-        # /etc/asound.conf rather than falling back to a dummy driver.
-        os.environ.setdefault("SDL_AUDIODRIVER", "alsa")
+        Thread-safe (see _init_lock): startup runs this on a
+        background thread while play() may lazily initialise from
+        another thread, so only one mixer init can run at a time.
+        """
+        with self._init_lock:
+            if self._initialized:
+                return True
 
-        try:
-            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=4096)
-            self._initialized = True
-            logger.info("Audio service initialized")
-            return True
-        except pygame.error as e:
-            logger.error(f"Failed to initialize audio: {e}")
-            return False
+            # Force SDL to use ALSA so it routes through the dmix chain in
+            # /etc/asound.conf rather than falling back to a dummy driver.
+            os.environ.setdefault("SDL_AUDIODRIVER", "alsa")
+
+            try:
+                pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=4096)
+                self._initialized = True
+                logger.info("Audio service initialized")
+                return True
+            except pygame.error as e:
+                logger.error(f"Failed to initialize audio: {e}")
+                return False
 
     def shutdown(self) -> None:
         """Shutdown audio service."""
