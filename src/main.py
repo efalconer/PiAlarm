@@ -52,6 +52,8 @@ class PiAlarm:
 
         self._running = False
         self._web_thread: threading.Thread | None = None
+        self._audio_thread: threading.Thread | None = None
+        self._time_thread: threading.Thread | None = None
         self._last_weather_update = 0
         self._last_alarm_check = -1
         self._forecast_page = 0  # 0=off, 1=hourly, 2=5-day
@@ -102,27 +104,82 @@ class PiAlarm:
         set_display(display)
         return display
 
+    def _draw_base_display(self) -> None:
+        """Draw the base clock display immediately.
+
+        Time/date only, from the system clock — no weather, no alarm
+        state, no network. Called as soon as the display is up, before
+        any slow step (NTP sync, audio init, weather), so the screen
+        is never blank while startup waits on something else. Never
+        raises: a failed draw must not stop startup.
+        """
+        try:
+            time_data = self.time_service.get_display_data()
+            data = DisplayData(
+                time=time_data["time"],
+                date=time_data["date"],
+                hour=time_data["hour"],
+                weekday_name=time_data["weekday_name"],
+                weather_temp=None,
+                weather_condition=None,
+                alarm_active=False,
+                alarm_label=None,
+                alarm_display_text="Wake up Claire!",
+                has_unread_messages=self.message_service.has_unread(),
+            )
+            self.display.update(data)
+            logger.info("Base display drawn")
+        except Exception as e:
+            logger.warning(f"Failed to draw base display: {e}")
+
+    def _init_audio_background(self) -> None:
+        """Background-thread worker: init audio, then apply the saved
+        volume. AudioService.initialize() is thread-safe, and play()
+        lazily initialises anyway, so a slow ALSA/I2S init here only
+        delays sound, never the display. Logs on failure; never
+        raises."""
+        try:
+            if self.audio_service.initialize():
+                self.audio_service.set_volume(self.config.volume)
+            else:
+                logger.warning("Audio service failed to initialize")
+        except Exception as e:
+            logger.warning(f"Background audio init failed: {e}")
+
+    def _sync_time_background(self) -> None:
+        """Background-thread worker: NTP sync. Logs its result; never
+        raises, and never blocks startup or the display."""
+        try:
+            synced = self.time_service.sync_time()
+            logger.info(f"NTP sync finished: {'ok' if synced else 'failed'}")
+        except Exception as e:
+            logger.warning(f"Background NTP sync failed: {e}")
+
     def initialize(self) -> bool:
-        """Initialize all services."""
+        """Initialize all services.
+
+        Startup order is deliberate — the display must be visible
+        before anything slow runs:
+          1. Display init + base clock draw (no network, no audio).
+          2. Buttons + callbacks (local GPIO only).
+          3. Audio init, NTP sync and weather fetch, all on background
+             daemon threads — they fill in later and can never hold
+             the screen blank.
+        Each step logs with a timestamp, so a future slow start can be
+        pinpointed in `journalctl -u pialarm` by the gap between log
+        lines.
+        """
         logger.info("Initializing PiAlarm...")
 
-        # Sync time
-        self.time_service.sync_time()
-
-        # Initialize audio
-        if not self.audio_service.initialize():
-            logger.warning("Audio service failed to initialize")
-
-        # Restore saved volume (defaults to full if never set)
-        self.audio_service.set_volume(self.config.volume)
-
-        # Initialize display
+        # 1. Display first, and draw the base clock immediately.
         if not self.display.initialize():
             logger.warning("Display failed to initialize")
         else:
             self.display.set_brightness(self.config.display_brightness)
+        logger.info("Display initialized")
+        self._draw_base_display()
 
-        # Initialize buttons
+        # 2. Buttons (local only — no network, no audio).
         if not self.button_handler.initialize():
             logger.warning("Button handler failed to initialize")
 
@@ -138,9 +195,30 @@ class PiAlarm:
         self.button_handler.set_hold_callback(
             Button.SNOOZE, self._on_snooze_hold, hold_time=VOLUME_HOLD_TIME
         )
+        logger.info("Buttons initialized")
 
-        # Fetch initial weather
-        self.weather_service.fetch_current()
+        # 3. Slow work in the background. Set the saved volume now so
+        # the field is correct even before the mixer is up; the
+        # background init applies it to the mixer once it is ready.
+        self.audio_service.set_volume(self.config.volume)
+        self._audio_thread = threading.Thread(
+            target=self._init_audio_background, daemon=True
+        )
+        self._audio_thread.start()
+        self._time_thread = threading.Thread(
+            target=self._sync_time_background, daemon=True
+        )
+        self._time_thread.start()
+        logger.info("Background audio init and NTP sync started")
+
+        # Weather fills the cache in the background; the display shows
+        # the clock (no weather) until the first fetch lands, and the
+        # main loop never blocks on a fetch. Mark this hour as already
+        # refreshed so the first main-loop tick does not re-trigger it.
+        self.weather_service.refresh_current_async()
+        self.weather_service.refresh_forecast_async()
+        self._last_weather_update = self.time_service.now().hour
+        logger.info("Background weather refresh started")
 
         logger.info("PiAlarm initialized")
         return True
@@ -356,7 +434,15 @@ class PiAlarm:
                 self._show_5day_forecast()
 
     def _show_forecast(self) -> None:
-        """Display the hourly forecast."""
+        """Display the hourly forecast.
+
+        Uses the cached forecast only (get_forecast() never touches
+        the network) and kicks off a background refresh, so pressing
+        the button can never block for up to 5s on a slow API. If the
+        cache is still empty, nothing is drawn this press — the next
+        press shows the data once the background fetch has landed.
+        """
+        self.weather_service.refresh_forecast_async()
         forecast = self.weather_service.get_forecast()
         if forecast:
             high, low = self.weather_service.get_forecast_high_low()
@@ -570,11 +656,18 @@ class PiAlarm:
         self.display.update(data)
 
     def _check_weather_refresh(self) -> None:
-        """Check if weather should be refreshed (hourly)."""
+        """Check if weather should be refreshed (hourly).
+
+        Triggers background refreshes only — returns immediately, so
+        a slow or failing API can never stall the main loop or the
+        display. The refresh helpers de-duplicate (no stacking) and
+        back off after failures.
+        """
         current_hour = self.time_service.now().hour
         if current_hour != self._last_weather_update:
             self._last_weather_update = current_hour
-            self.weather_service.fetch_current(force=True)
+            self.weather_service.refresh_current_async(force=True)
+            self.weather_service.refresh_forecast_async()
 
     def _check_alarms(self) -> None:
         """Check for triggered alarms (once per minute)."""

@@ -1,6 +1,7 @@
 """Weather service for PiAlarm - fetches weather from WeatherAPI.com."""
 
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -63,6 +64,17 @@ class WeatherService:
         self._5day_forecast: list[ForecastDay] = []
         self._last_fetch: datetime | None = None
         self._cache_duration = timedelta(hours=1)
+        # Background-refresh state: a refresh runs on a daemon thread and
+        # never blocks the main loop. _refresh_lock guards the two
+        # _refreshing_* flags; _last_*_failure records the last failed
+        # fetch so a failing endpoint is not retried more often than
+        # _retry_backoff (a failed fetch must not spin the main loop).
+        self._refresh_lock = threading.Lock()
+        self._refreshing_current = False
+        self._refreshing_forecast = False
+        self._last_current_failure: datetime | None = None
+        self._last_forecast_failure: datetime | None = None
+        self._retry_backoff = timedelta(seconds=60)
 
     def _is_cache_valid(self) -> bool:
         """Check if cached data is still valid."""
@@ -85,7 +97,13 @@ class WeatherService:
         return location or None
 
     def fetch_current(self, force: bool = False) -> CurrentWeather | None:
-        """Fetch current weather. Uses cache unless force=True."""
+        """Fetch current weather. Uses cache unless force=True.
+
+        This is a blocking network call — only ever call it from a
+        background thread (see refresh_current_async). Callers on the
+        main loop must use get_current(), which returns cached data
+        only and never touches the network.
+        """
         if not force and self._is_cache_valid() and self._current_weather:
             return self._current_weather
 
@@ -98,7 +116,7 @@ class WeatherService:
             response = requests.get(
                 f"{WEATHER_API_BASE}/current.json",
                 params={"key": api_key, "q": location},
-                timeout=10,
+                timeout=5,
             )
             response.raise_for_status()
             data = response.json()
@@ -115,12 +133,78 @@ class WeatherService:
                 last_updated=self.time_service.now(),
             )
             self._last_fetch = self.time_service.now()
+            self._last_current_failure = None
             logger.info(f"Weather updated: {self._current_weather.temp_f}°F, {self._current_weather.condition}")
             return self._current_weather
 
         except requests.RequestException as e:
+            self._last_current_failure = self.time_service.now()
             logger.error(f"Failed to fetch weather: {e}")
             return self._current_weather  # Return cached data if available
+
+    def refresh_current_async(self, force: bool = False) -> bool:
+        """Start a background refresh of the current weather.
+
+        Returns True if a refresh thread was started, False if one is
+        already running, the cache is fresh, or a recent failure is
+        still inside the retry backoff (unless force=True). Never
+        blocks — the fetch happens on a daemon thread.
+        """
+        with self._refresh_lock:
+            if self._refreshing_current:
+                return False
+            if not force and self._is_cache_valid() and self._current_weather:
+                return False
+            if (
+                not force
+                and self._last_current_failure is not None
+                and self.time_service.now() - self._last_current_failure < self._retry_backoff
+            ):
+                return False
+            self._refreshing_current = True
+        threading.Thread(
+            target=self._run_current_refresh, args=(force,), daemon=True
+        ).start()
+        return True
+
+    def _run_current_refresh(self, force: bool) -> None:
+        """Background-thread worker for refresh_current_async."""
+        try:
+            self.fetch_current(force=force)
+        except Exception as e:
+            logger.error(f"Background weather refresh failed: {e}")
+        finally:
+            with self._refresh_lock:
+                self._refreshing_current = False
+
+    def refresh_forecast_async(self) -> bool:
+        """Start a background refresh of the forecast.
+
+        Returns True if a refresh thread was started, False if one is
+        already running or a recent failure is still inside the retry
+        backoff. Never blocks.
+        """
+        with self._refresh_lock:
+            if self._refreshing_forecast:
+                return False
+            if (
+                self._last_forecast_failure is not None
+                and self.time_service.now() - self._last_forecast_failure < self._retry_backoff
+            ):
+                return False
+            self._refreshing_forecast = True
+        threading.Thread(target=self._run_forecast_refresh, daemon=True).start()
+        return True
+
+    def _run_forecast_refresh(self) -> None:
+        """Background-thread worker for refresh_forecast_async."""
+        try:
+            self.fetch_forecast()
+        except Exception as e:
+            logger.error(f"Background forecast refresh failed: {e}")
+        finally:
+            with self._refresh_lock:
+                self._refreshing_forecast = False
 
     def fetch_forecast(self) -> list[ForecastHour]:
         """Fetch hourly forecast for rest of today."""
@@ -133,7 +217,7 @@ class WeatherService:
             response = requests.get(
                 f"{WEATHER_API_BASE}/forecast.json",
                 params={"key": api_key, "q": location, "days": 5},
-                timeout=10,
+                timeout=5,
             )
             response.raise_for_status()
             data = response.json()
@@ -170,22 +254,35 @@ class WeatherService:
             ]
 
             self._forecast = forecast
+            self._last_forecast_failure = None
             logger.info(f"Forecast updated: {len(forecast)} hours, {len(self._5day_forecast)} days")
             return forecast
 
         except requests.RequestException as e:
+            self._last_forecast_failure = self.time_service.now()
             logger.error(f"Failed to fetch forecast: {e}")
             return self._forecast  # Return cached data if available
 
     def get_current(self) -> CurrentWeather | None:
-        """Get current weather (from cache or fetch if needed)."""
-        if self._is_cache_valid() and self._current_weather:
-            return self._current_weather
-        return self.fetch_current()
+        """Get current weather from the cache only.
+
+        Never fetches from the network: a slow or failing API must
+        not block the main loop or the display. Use
+        refresh_current_async() to fill the cache in the background.
+        A stale cached reading is still returned (better than a blank
+        display while a background refresh is in flight); only a
+        complete absence of cached data returns None.
+        """
+        return self._current_weather
 
     def get_forecast(self) -> list[ForecastHour]:
-        """Get forecast (always fetches fresh data)."""
-        return self.fetch_forecast()
+        """Get the cached forecast (never fetches from the network).
+
+        Use refresh_forecast_async() to fill the cache in the
+        background; callers should show the cached data and let the
+        next press / refresh pick up the new data.
+        """
+        return list(self._forecast)
 
     def get_forecast_high_low(self) -> tuple[float | None, float | None]:
         """Return today's forecast high and low in °F (None if not yet fetched)."""
