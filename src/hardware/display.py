@@ -136,6 +136,20 @@ class Display(ABC):
         when alarm is None). position/total are 1-based, for cycling."""
         pass
 
+    @abstractmethod
+    def show_wifi_reset(
+        self,
+        seconds_remaining: int,
+        status: str,
+        ip: str | None = None,
+    ) -> None:
+        """Display the Wi-Fi reset screen. status is one of:
+        "countdown" (seconds_remaining 3, 2, 1 while the combo is
+        held), "resetting" (the reset is running), "connected"
+        (ip is the new address), "failed" (no IP after the reset),
+        or "no_saved" (no saved Wi-Fi connection exists)."""
+        pass
+
 
 class ConsoleDisplay(Display):
     """Console-based display for development/testing."""
@@ -225,6 +239,28 @@ class ConsoleDisplay(Display):
         filled = int(volume * 20)
         bar = "#" * filled + "-" * (20 - filled)
         print(f"\n[Volume] Vol {pct}% [{bar}]", flush=True)
+
+    def show_wifi_reset(
+        self,
+        seconds_remaining: int,
+        status: str,
+        ip: str | None = None,
+    ) -> None:
+        """Display the Wi-Fi reset screen (console)."""
+        if status == "countdown":
+            print(
+                f"\n[Wi-Fi] Resetting Wi-Fi in {seconds_remaining}… "
+                "release a button to cancel",
+                flush=True,
+            )
+        elif status == "resetting":
+            print("\n[Wi-Fi] Resetting Wi-Fi…", flush=True)
+        elif status == "connected":
+            print(f"\n[Wi-Fi] Connected — {ip}", flush=True)
+        elif status == "no_saved":
+            print("\n[Wi-Fi] No saved Wi-Fi connection", flush=True)
+        else:  # "failed"
+            print("\n[Wi-Fi] Wi-Fi failed — try reboot", flush=True)
 
     def show_next_alarm(
         self,
@@ -930,6 +966,86 @@ class WaveshareOLED(Display):
             # Button hints
             draw.text((0, 55), "< Down", font=self._font_tiny, fill="white")
             draw.text((88, 55), "Up >", font=self._font_tiny, fill="white")
+
+    def show_wifi_reset(
+        self,
+        seconds_remaining: int,
+        status: str,
+        ip: str | None = None,
+    ) -> None:
+        """Display the Wi-Fi reset screen: header, big countdown
+        number while the combo is held, then a status line (and the
+        IP address when connected)."""
+        if not self._device:
+            return
+
+        from luma.core.render import canvas
+
+        with canvas(self._device) as draw:
+            draw.text((0, 0), "Wi-Fi Reset", font=self._font_tiny, fill="white")
+            if status == "countdown":
+                big = str(seconds_remaining)
+                bbox = draw.textbbox((0, 0), big, font=self._font_time)
+                text_w = bbox[2] - bbox[0]
+                draw.text(
+                    ((self.WIDTH - text_w) // 2, 12),
+                    big,
+                    font=self._font_time,
+                    fill="white",
+                )
+                hint = "Release to cancel"
+            elif status == "resetting":
+                msg = "Resetting…"
+                bbox = draw.textbbox((0, 0), msg, font=self._font_medium)
+                text_w = bbox[2] - bbox[0]
+                draw.text(
+                    ((self.WIDTH - text_w) // 2, 20),
+                    msg,
+                    font=self._font_medium,
+                    fill="white",
+                )
+                hint = "Please wait"
+            elif status == "connected":
+                msg = "Connected"
+                bbox = draw.textbbox((0, 0), msg, font=self._font_medium)
+                text_w = bbox[2] - bbox[0]
+                draw.text(
+                    ((self.WIDTH - text_w) // 2, 14),
+                    msg,
+                    font=self._font_medium,
+                    fill="white",
+                )
+                hint = ip or ""
+            elif status == "no_saved":
+                msg = "No saved"
+                bbox = draw.textbbox((0, 0), msg, font=self._font_medium)
+                text_w = bbox[2] - bbox[0]
+                draw.text(
+                    ((self.WIDTH - text_w) // 2, 14),
+                    msg,
+                    font=self._font_medium,
+                    fill="white",
+                )
+                hint = "Wi-Fi network"
+            else:  # "failed"
+                msg = "Wi-Fi failed"
+                bbox = draw.textbbox((0, 0), msg, font=self._font_medium)
+                text_w = bbox[2] - bbox[0]
+                draw.text(
+                    ((self.WIDTH - text_w) // 2, 14),
+                    msg,
+                    font=self._font_medium,
+                    fill="white",
+                )
+                hint = "Try reboot"
+            if hint:
+                hint_w = draw.textbbox((0, 0), hint, font=self._font_tiny)[2]
+                draw.text(
+                    ((self.WIDTH - hint_w) // 2, 55),
+                    hint,
+                    font=self._font_tiny,
+                    fill="white",
+                )
 
     def show_next_alarm(
         self,
