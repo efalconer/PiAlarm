@@ -1,6 +1,7 @@
 """PiAlarm - Main application entry point."""
 
 import logging
+import math
 import signal
 import sys
 import threading
@@ -12,6 +13,7 @@ from src.services.weather_service import get_weather_service
 from src.services.alarm_service import get_alarm_service
 from src.services.audio_service import get_audio_service
 from src.services.message_service import get_message_service
+from src.services.wifi_service import get_wifi_service
 from src.hardware.buttons import get_button_handler, Button
 from src.hardware.display import get_display, set_display, DisplayData, ConsoleDisplay, WaveshareOLED
 from src.web.app import run_web_server
@@ -36,6 +38,13 @@ ALARM_HOLD_TIME = 0.8
 ALARM_BUMP_MINUTES = 15
 ALARM_TIMEOUT_SECONDS = 10.0
 
+# Wi-Fi reset: hold Forecast + Messages together this long, in normal
+# clock mode only, to run the nmcli recovery sequence. Releasing
+# either button before then cancels it. How long the connected/failed
+# result stays on screen before the normal clock returns.
+WIFI_HOLD_TIME = 3.0
+WIFI_RESULT_SECONDS = 5.0
+
 
 class PiAlarm:
     """Main application controller."""
@@ -47,6 +56,7 @@ class PiAlarm:
         self.alarm_service = get_alarm_service()
         self.audio_service = get_audio_service()
         self.message_service = get_message_service()
+        self.wifi_service = get_wifi_service()
         self.button_handler = get_button_handler()
         self.display = self._init_display()
 
@@ -54,6 +64,14 @@ class PiAlarm:
         self._web_thread: threading.Thread | None = None
         self._audio_thread: threading.Thread | None = None
         self._time_thread: threading.Thread | None = None
+        self._wifi_thread: threading.Thread | None = None
+        self._wifi_lock = threading.Lock()
+        self._wifi_mode = False  # combo held, countdown on screen
+        self._wifi_until: float = 0
+        self._wifi_reset_running = False
+        self._wifi_status: str = "resetting"
+        self._wifi_ip: str | None = None
+        self._wifi_result_until: float = 0
         self._last_weather_update = 0
         self._last_alarm_check = -1
         self._forecast_page = 0  # 0=off, 1=hourly, 2=5-day
@@ -195,6 +213,19 @@ class PiAlarm:
         self.button_handler.set_hold_callback(
             Button.SNOOZE, self._on_snooze_hold, hold_time=VOLUME_HOLD_TIME
         )
+
+        # Hold Forecast + Messages together to reset Wi-Fi. Normal
+        # clock mode only: the guard blocks it in music mode (where
+        # they skip tracks), in volume/alarm-nudge mode (where they
+        # adjust volume/alarms), and while an alarm is ringing.
+        self.button_handler.set_combo_hold_callback(
+            (Button.FORECAST, Button.MESSAGES),
+            on_start=self._on_wifi_combo_start,
+            on_complete=self._on_wifi_combo_complete,
+            on_cancel=self._on_wifi_combo_cancel,
+            hold_time=WIFI_HOLD_TIME,
+            guard=self._wifi_combo_allowed,
+        )
         logger.info("Buttons initialized")
 
         # 3. Slow work in the background. Set the saved volume now so
@@ -263,6 +294,127 @@ class PiAlarm:
             self._enter_volume_mode()
         else:
             self._enter_alarm_mode()
+
+    # --- Wi-Fi reset (Forecast + Messages held together) ---
+
+    def _wifi_combo_allowed(self) -> bool:
+        """Guard for the Wi-Fi reset combo: normal clock mode only.
+        Not in music mode, volume mode, or alarm-nudge mode, and not
+        while an alarm is ringing — Forecast/Messages already have
+        jobs in all of those."""
+        return (
+            not self.alarm_service.is_alarm_active
+            and not self._music_mode
+            and not self._volume_mode
+            and not self._alarm_mode
+            and not self._wifi_reset_running
+        )
+
+    def _wifi_remaining(self) -> int:
+        """Whole seconds left on the Wi-Fi reset countdown (3, 2, 1)."""
+        return max(0, math.ceil(self._wifi_until - time.monotonic()))
+
+    def _update_wifi_display(self) -> None:
+        """Draw the Wi-Fi reset screen for the current phase:
+        countdown while the combo is held, "resetting" while the
+        background reset runs, then the result (connected + IP,
+        failed, or no saved connection)."""
+        with self._wifi_lock:
+            running = self._wifi_reset_running
+            status = self._wifi_status
+            ip = self._wifi_ip
+        if self._wifi_mode:
+            self.display.show_wifi_reset(self._wifi_remaining(), "countdown")
+        elif running:
+            self.display.show_wifi_reset(0, "resetting")
+        else:
+            self.display.show_wifi_reset(0, status, ip)
+
+    def _on_wifi_combo_start(self) -> None:
+        """Both Wi-Fi buttons are held: clear any mode, show the
+        3-2-1 countdown, and wait. Releasing either button cancels
+        (via _on_wifi_combo_cancel); completing the hold runs the
+        reset in the background. Re-checks the guard — modes may
+        have changed since the combo was registered."""
+        if not self._wifi_combo_allowed():
+            self.button_handler.abort_combo((Button.FORECAST, Button.MESSAGES))
+            return
+        self._exit_volume_mode()
+        self._exit_alarm_mode()
+        self._forecast_page = 0
+        self._showing_message = False
+        self._no_messages_until = 0
+        self._review_mode = False
+        self._review_messages = []
+        self._review_index = 0
+        self.display.clear_message()
+        self._wifi_mode = True
+        self._wifi_until = time.monotonic() + WIFI_HOLD_TIME
+        logger.info("Wi-Fi reset combo started — hold both buttons 3s to reset Wi-Fi")
+        self._update_wifi_display()
+
+    def _on_wifi_combo_cancel(self) -> None:
+        """A Wi-Fi button was released before the hold finished:
+        cancel, clear the countdown, and return to the normal clock.
+        No reset, no forecast, no message — the button handler
+        suppresses those for combo presses."""
+        if not self._wifi_mode:
+            return
+        self._wifi_mode = False
+        logger.info("Wi-Fi reset cancelled — button released before 3s")
+        self.display.clear_message()
+
+    def _on_wifi_combo_complete(self) -> None:
+        """Both buttons held for the full 3s: start the reset on a
+        background daemon thread so the clock keeps ticking while
+        nmcli runs. The result is drawn by the main loop."""
+        if self._wifi_reset_running:
+            return
+        self._wifi_mode = False
+        with self._wifi_lock:
+            self._wifi_reset_running = True
+            self._wifi_status = "resetting"
+            self._wifi_ip = None
+        logger.info("Wi-Fi reset combo complete — resetting Wi-Fi in background")
+        self._update_wifi_display()
+        self._wifi_thread = threading.Thread(
+            target=self._run_wifi_reset_background, daemon=True
+        )
+        self._wifi_thread.start()
+
+    def _run_wifi_reset_background(self) -> None:
+        """Background-thread worker: run the recovery sequence, then
+        record the result for the main loop to display for a few
+        seconds. Never raises. On success, also kick off a weather
+        refresh so the display fills in once the network is back."""
+        try:
+            success, ip, reason = self.wifi_service.reset_wifi()
+        except Exception as e:
+            logger.error(f"Wi-Fi reset crashed: {e}")
+            success, ip, reason = False, None, "no_ip"
+        with self._wifi_lock:
+            self._wifi_reset_running = False
+            self._wifi_ip = ip
+            # Map the service's reason onto a display status:
+            # "connected", "no_saved", or "failed" (everything else —
+            # nmcli missing, connection-up failed, no IP — is a
+            # failure the buttons cannot fix; a reboot is next).
+            if success:
+                self._wifi_status = "connected"
+            elif reason == "no_saved_connection":
+                self._wifi_status = "no_saved"
+            else:
+                self._wifi_status = "failed"
+            self._wifi_result_until = time.monotonic() + WIFI_RESULT_SECONDS
+        if success:
+            logger.info(f"Wi-Fi reset succeeded — IP {ip}")
+            try:
+                self.weather_service.refresh_current_async()
+                self.weather_service.refresh_forecast_async()
+            except Exception as e:
+                logger.warning(f"Weather refresh after Wi-Fi reset failed: {e}")
+        else:
+            logger.warning(f"Wi-Fi reset failed ({reason}) — try reboot")
 
     # --- Alarm-nudge mode ---
 
@@ -573,6 +725,22 @@ class PiAlarm:
 
     def _update_display(self) -> None:
         """Update display with current data."""
+        # Wi-Fi reset countdown / running / result takes priority over
+        # the normal clock, but never over a ringing alarm: if an
+        # alarm starts while the combo is held or the reset is
+        # running, abort the combo and let the alarm through (the
+        # background reset thread, if any, still finishes harmlessly).
+        with self._wifi_lock:
+            wifi_running = self._wifi_reset_running
+            wifi_result_until = self._wifi_result_until
+        if self._wifi_mode or wifi_running or time.monotonic() < wifi_result_until:
+            if self.alarm_service.is_alarm_active:
+                self.button_handler.abort_combo((Button.FORECAST, Button.MESSAGES))
+                self._wifi_mode = False
+                self.display.clear_message()
+            else:
+                self._update_wifi_display()
+                return
         # Alarm takes priority over everything
         if self.alarm_service.is_alarm_active:
             self._forecast_page = 0
