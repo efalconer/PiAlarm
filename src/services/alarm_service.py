@@ -20,6 +20,25 @@ DB_PATH = DATA_DIR / "alarms.db"
 DEFAULT_DISPLAY_TEXT = "Wake up Claire!"
 AUTO_DISMISS_MINUTES = 5  # Auto-dismiss alarm after this many minutes
 
+# Short day names, indexed by weekday (0=Monday, 6=Sunday).
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def format_alarm_days(days: list[int]) -> str:
+    """Format an alarm's days as a short read-only string.
+
+    [] or all seven days -> "Daily"; Mon-Fri -> "Mon-Fri";
+    Sat-Sun -> "Sat-Sun"; otherwise the day names joined with spaces.
+    """
+    days_set = set(days)
+    if not days_set or days_set == set(range(7)):
+        return "Daily"
+    if days_set == {0, 1, 2, 3, 4}:
+        return "Mon-Fri"
+    if days_set == {5, 6}:
+        return "Sat-Sun"
+    return " ".join(DAY_NAMES[d] for d in sorted(days_set) if 0 <= d <= 6)
+
 
 @dataclass
 class Alarm:
@@ -163,6 +182,60 @@ class AlarmService:
             self.update(alarm)
             return alarm.enabled
         return False
+
+    def next_occurrence(self, alarm: Alarm, now: datetime | None = None) -> datetime:
+        """Return the next datetime this alarm will fire (ignoring
+        whether it is enabled). Days empty means daily. The result is
+        strictly after ``now`` — an alarm whose time today has already
+        passed rolls to its next matching day."""
+        if now is None:
+            now = self.time_service.now()
+        for offset in range(8):
+            candidate_date = now.date() + timedelta(days=offset)
+            if alarm.days and candidate_date.weekday() not in alarm.days:
+                continue
+            candidate = datetime.combine(
+                candidate_date,
+                datetime.min.time().replace(hour=alarm.hour, minute=alarm.minute),
+                tzinfo=now.tzinfo,
+            )
+            if candidate > now:
+                return candidate
+        # Unreachable for a valid alarm (the 8th day always matches an
+        # empty-days alarm, and a weekly alarm repeats within 7 days),
+        # but fall back to a week out rather than crashing.
+        return now + timedelta(days=7)
+
+    def get_ordered_alarms(self, now: datetime | None = None) -> list[Alarm]:
+        """All alarms sorted by their next occurrence, then by time,
+        then by id (stable, so cycling is predictable)."""
+        if now is None:
+            now = self.time_service.now()
+        alarms = self.get_all()
+        return sorted(
+            alarms,
+            key=lambda a: (self.next_occurrence(a, now), a.hour, a.minute, a.id or 0),
+        )
+
+    def get_next_alarm(self, now: datetime | None = None) -> Alarm | None:
+        """The earliest upcoming *enabled* alarm, or None if none
+        are enabled."""
+        for alarm in self.get_ordered_alarms(now):
+            if alarm.enabled:
+                return alarm
+        return None
+
+    def bump_alarm(self, alarm: Alarm, minutes_delta: int) -> Alarm | None:
+        """Shift an alarm by minutes_delta minutes (wrapping modulo
+        24h, days unchanged) and persist it immediately. Returns the
+        updated alarm, or None if it has no id."""
+        if alarm.id is None:
+            return None
+        total = (alarm.hour * 60 + alarm.minute + minutes_delta) % (24 * 60)
+        alarm.hour, alarm.minute = divmod(total, 60)
+        self.update(alarm)
+        logger.info(f"Bumped alarm {alarm.id} to {alarm.hour:02d}:{alarm.minute:02d}")
+        return alarm
 
     def set_trigger_callback(self, callback: Callable[[Alarm], None]) -> None:
         """Set callback for when an alarm triggers."""

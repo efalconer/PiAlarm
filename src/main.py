@@ -29,6 +29,13 @@ VOLUME_HOLD_TIME = 0.8
 VOLUME_STEP = 0.1
 VOLUME_TIMEOUT_SECONDS = 5.0
 
+# Alarm-nudge mode: same hold as volume mode, but only outside music
+# mode. Bump step per Forecast/Messages press, and how long the alarm
+# screen stays up with no button press before exiting.
+ALARM_HOLD_TIME = 0.8
+ALARM_BUMP_MINUTES = 15
+ALARM_TIMEOUT_SECONDS = 10.0
+
 
 class PiAlarm:
     """Main application controller."""
@@ -52,6 +59,10 @@ class PiAlarm:
         self._music_mode = False
         self._volume_mode = False
         self._volume_until: float = 0
+        self._alarm_mode = False
+        self._alarm_until: float = 0
+        self._alarm_list: list = []
+        self._alarm_index = 0
         self._no_messages_until: float = 0
         self._review_mode = False
         self._review_messages: list = []
@@ -146,29 +157,123 @@ class PiAlarm:
         logger.info("PiAlarm shutdown complete")
 
     def _on_snooze(self) -> None:
-        """Handle snooze button press — exits volume mode, otherwise snoozes."""
+        """Handle snooze button press. Priority: ringing alarm >
+        alarm-nudge mode (toggle) > volume mode (exit) > snooze."""
         logger.info("Snooze button pressed")
+        if self.alarm_service.is_alarm_active:
+            self.alarm_service.snooze()
+            return
+        if self._alarm_mode:
+            self._toggle_nudge_alarm()
+            return
         if self._volume_mode:
             self._exit_volume_mode()
             return
         self.alarm_service.snooze()
 
     def _on_snooze_hold(self) -> None:
-        """Handle holding Snooze (~0.8s). In music mode with no alarm
-        active, enter volume mode (fires once, does not repeat). While
-        an alarm is active, a hold snoozes exactly like a short press.
-        Outside music mode with no alarm, a hold does nothing."""
+        """Handle holding Snooze (~0.8s). While an alarm is active, a
+        hold snoozes exactly like a short press. In music mode with no
+        alarm active, enter volume mode. Outside music mode with no
+        alarm active, enter alarm-nudge mode. Fires once, does not
+        repeat, and never also fires the short press."""
         if self.alarm_service.is_alarm_active:
             logger.info("Snooze held — snoozing alarm")
             self.alarm_service.snooze()
             return
         if self._music_mode:
             self._enter_volume_mode()
+        else:
+            self._enter_alarm_mode()
+
+    # --- Alarm-nudge mode ---
+
+    def _current_nudge_alarm(self):
+        """The alarm currently shown in alarm-nudge mode, or None."""
+        if not self._alarm_list:
+            return None
+        if 0 <= self._alarm_index < len(self._alarm_list):
+            return self._alarm_list[self._alarm_index]
+        return None
+
+    def _enter_alarm_mode(self) -> None:
+        """Enter alarm-nudge mode, showing the next alarm. The list is
+        ordered by next occurrence; the first enabled alarm is shown,
+        or the first alarm if none are enabled, or "No alarms" if
+        there are none at all."""
+        if self._music_mode or self.alarm_service.is_alarm_active:
+            return
+        self._exit_volume_mode()
+        self._alarm_list = self.alarm_service.get_ordered_alarms()
+        next_alarm = self.alarm_service.get_next_alarm()
+        if next_alarm is not None:
+            self._alarm_index = self._alarm_list.index(next_alarm)
+        else:
+            self._alarm_index = 0
+        self._alarm_mode = True
+        self._alarm_until = time.monotonic() + ALARM_TIMEOUT_SECONDS
+        self._forecast_page = 0
+        self._showing_message = False
+        self._no_messages_until = 0
+        self._review_mode = False
+        self._review_messages = []
+        self._review_index = 0
+        self.display.clear_message()
+        logger.info("Alarm-nudge mode entered")
+        self._update_alarm_display()
+
+    def _exit_alarm_mode(self) -> None:
+        """Exit alarm-nudge mode (back to the normal clock display)."""
+        if self._alarm_mode:
+            logger.info("Exiting alarm-nudge mode")
+        self._alarm_mode = False
+        self._alarm_list = []
+        self._alarm_index = 0
+
+    def _reset_alarm_timeout(self) -> None:
+        """Reset the alarm-mode timeout after a button press/change."""
+        self._alarm_until = time.monotonic() + ALARM_TIMEOUT_SECONDS
+
+    def _update_alarm_display(self) -> None:
+        """Update display while in alarm-nudge mode."""
+        alarm = self._current_nudge_alarm()
+        self.display.show_next_alarm(alarm, self._alarm_index + 1, len(self._alarm_list))
+
+    def _bump_nudge_alarm(self, minutes_delta: int) -> None:
+        """Bump the shown alarm by +/- minutes and save immediately."""
+        alarm = self._current_nudge_alarm()
+        if alarm is None:
+            return
+        updated = self.alarm_service.bump_alarm(alarm, minutes_delta)
+        if updated is not None:
+            self._alarm_list[self._alarm_index] = updated
+        self._reset_alarm_timeout()
+        self._update_alarm_display()
+
+    def _toggle_nudge_alarm(self) -> None:
+        """Toggle the shown alarm on/off and save immediately."""
+        alarm = self._current_nudge_alarm()
+        if alarm is None:
+            return
+        alarm.enabled = not alarm.enabled
+        self.alarm_service.update(alarm)
+        logger.info(f"Alarm {alarm.id} {'enabled' if alarm.enabled else 'disabled'}")
+        self._reset_alarm_timeout()
+        self._update_alarm_display()
+
+    def _cycle_nudge_alarm(self) -> None:
+        """Cycle to the next alarm in chronological order (wraps)."""
+        if not self._alarm_list:
+            return
+        self._alarm_index = (self._alarm_index + 1) % len(self._alarm_list)
+        self._reset_alarm_timeout()
+        self._update_alarm_display()
 
     def _enter_volume_mode(self) -> None:
         """Enter volume mode and show the current volume."""
         if not self._music_mode or self.alarm_service.is_alarm_active:
             return
+        self._exit_alarm_mode()
         self._volume_mode = True
         self._volume_until = time.monotonic() + VOLUME_TIMEOUT_SECONDS
         logger.info(f"Volume mode — {int(self.audio_service.get_volume() * 100)}%")
@@ -191,6 +296,17 @@ class PiAlarm:
     def _on_dismiss(self) -> None:
         """Handle dismiss button press — always returns to main screen."""
         logger.info("Dismiss button pressed")
+        if self._alarm_mode:
+            # Exit alarm-nudge mode only; dismiss/stop nothing else.
+            self._exit_alarm_mode()
+            self._forecast_page = 0
+            self._showing_message = False
+            self._no_messages_until = 0
+            self._review_mode = False
+            self._review_messages = []
+            self._review_index = 0
+            self.display.clear_message()
+            return
         if self._volume_mode:
             # Exit volume mode only; music keeps playing.
             self._exit_volume_mode()
@@ -216,8 +332,13 @@ class PiAlarm:
         self.display.clear_message()
 
     def _on_forecast(self) -> None:
-        """Handle forecast button press - volume down in volume mode,
-        otherwise cycle forecast pages, or previous track in music mode."""
+        """Handle forecast button press - bump alarm down in
+        alarm-nudge mode, volume down in volume mode, otherwise cycle
+        forecast pages, or previous track in music mode."""
+        if self._alarm_mode:
+            logger.info("Forecast button pressed — bump alarm -15 min")
+            self._bump_nudge_alarm(-ALARM_BUMP_MINUTES)
+            return
         if self._volume_mode:
             logger.info("Forecast button pressed — volume down")
             self._change_volume(-VOLUME_STEP)
@@ -270,8 +391,13 @@ class PiAlarm:
         self.display.show_5day_forecast(days_data)
 
     def _on_messages(self) -> None:
-        """Handle messages button press - volume up in volume mode,
-        otherwise next track in music mode, otherwise cycle messages."""
+        """Handle messages button press - bump alarm up in alarm-nudge
+        mode, volume up in volume mode, otherwise next track in music
+        mode, otherwise cycle messages."""
+        if self._alarm_mode:
+            logger.info("Messages button pressed — bump alarm +15 min")
+            self._bump_nudge_alarm(ALARM_BUMP_MINUTES)
+            return
         if self._volume_mode:
             logger.info("Messages button pressed — volume up")
             self._change_volume(VOLUME_STEP)
@@ -322,8 +448,12 @@ class PiAlarm:
         self._no_messages_until = time.time() + 5
 
     def _on_music(self) -> None:
-        """Handle music button press - start music player with all uploaded tracks."""
+        """Handle music button press - cycle alarms in alarm-nudge
+        mode, otherwise start music player with all uploaded tracks."""
         logger.info("Music button pressed")
+        if self._alarm_mode:
+            self._cycle_nudge_alarm()
+            return
         tracks = self.audio_service.get_available_sounds(exclude_alarm_only=True)
         if not tracks:
             logger.warning("No music files found in music directory")
@@ -331,6 +461,7 @@ class PiAlarm:
         self._forecast_page = 0
         self._showing_message = False
         self._volume_mode = False
+        self._alarm_mode = False
         self._music_mode = True
         self.audio_service.play_playlist(tracks, start_index=0)
         logger.info(f"Music player started with {len(tracks)} track(s)")
@@ -362,12 +493,22 @@ class PiAlarm:
             self._showing_message = False
             self._music_mode = False
             self._volume_mode = False
+            self._alarm_mode = False
             self._review_mode = False
             self._review_messages = []
             self._review_index = 0
+        elif self._alarm_mode:
+            # Alarm-nudge mode: exit on timeout, otherwise show the
+            # alarm screen instead of the normal clock display.
+            if time.monotonic() >= self._alarm_until:
+                self._exit_alarm_mode()
+            else:
+                self._update_alarm_display()
+                return
         elif self.audio_service.is_playlist_mode and not self._music_mode:
             # Playlist started from web or other source — enter music mode
             self._music_mode = True
+            self._alarm_mode = False
             self._forecast_page = 0
             self._showing_message = False
         elif self._music_mode:
@@ -375,6 +516,7 @@ class PiAlarm:
             if not self.audio_service.is_playlist_mode and not self.audio_service.has_active_playback():
                 self._music_mode = False
                 self._volume_mode = False
+                self._alarm_mode = False
             elif self._volume_mode:
                 # Volume mode: exit on timeout, otherwise show the volume
                 # screen instead of the Now Playing screen.

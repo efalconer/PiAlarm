@@ -7,7 +7,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from src.services.alarm_service import Alarm
     from src.services.sprite_service import SpriteService
+
+
+def format_alarm_time(hour: int, minute: int, use_24h: bool = False) -> str:
+    """Format an alarm hour/minute for display, e.g. "7:00 AM"."""
+    if use_24h:
+        return f"{hour:02d}:{minute:02d}"
+    suffix = "AM" if hour < 12 else "PM"
+    hour12 = hour % 12 or 12
+    return f"{hour12}:{minute:02d} {suffix}"
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +125,17 @@ class Display(ABC):
         """Display a dedicated volume screen (0.0-1.0)."""
         pass
 
+    @abstractmethod
+    def show_next_alarm(
+        self,
+        alarm: "Alarm | None",
+        position: int = 1,
+        total: int = 1,
+    ) -> None:
+        """Display the alarm-nudge screen for one alarm (or "No alarms"
+        when alarm is None). position/total are 1-based, for cycling."""
+        pass
+
 
 class ConsoleDisplay(Display):
     """Console-based display for development/testing."""
@@ -204,6 +225,28 @@ class ConsoleDisplay(Display):
         filled = int(volume * 20)
         bar = "#" * filled + "-" * (20 - filled)
         print(f"\n[Volume] Vol {pct}% [{bar}]", flush=True)
+
+    def show_next_alarm(
+        self,
+        alarm: "Alarm | None",
+        position: int = 1,
+        total: int = 1,
+    ) -> None:
+        """Display the alarm-nudge screen (console)."""
+        if alarm is None:
+            print("\n[Next Alarm] No alarms", flush=True)
+            return
+        # Import here to avoid a hard dependency at module load.
+        from src.services.alarm_service import format_alarm_days
+
+        time_str = format_alarm_time(alarm.hour, alarm.minute)
+        state = "ON" if alarm.enabled else "OFF"
+        label = f" {alarm.label}" if alarm.label else ""
+        print(
+            f"\n[Next Alarm] {time_str} {format_alarm_days(alarm.days)} {state}"
+            f" ({position} of {total}){label}",
+            flush=True,
+        )
 
 
 class WaveshareOLED(Display):
@@ -887,6 +930,79 @@ class WaveshareOLED(Display):
             # Button hints
             draw.text((0, 55), "< Down", font=self._font_tiny, fill="white")
             draw.text((88, 55), "Up >", font=self._font_tiny, fill="white")
+
+    def show_next_alarm(
+        self,
+        alarm: "Alarm | None",
+        position: int = 1,
+        total: int = 1,
+    ) -> None:
+        """Display the alarm-nudge screen: big time, days, ON/OFF,
+        and position (e.g. "2 of 3")."""
+        if not self._device:
+            return
+
+        from luma.core.render import canvas
+        from src.services.alarm_service import format_alarm_days
+
+        with canvas(self._device) as draw:
+            # Header row: "Next Alarm" left, ON/OFF right
+            draw.text((0, 0), "Next Alarm", font=self._font_tiny, fill="white")
+            if alarm is not None:
+                state = "ON" if alarm.enabled else "OFF"
+                state_w = draw.textbbox((0, 0), state, font=self._font_tiny)[2]
+                draw.text(
+                    (self.WIDTH - state_w, 0),
+                    state,
+                    font=self._font_tiny,
+                    fill="white",
+                )
+
+            if alarm is None:
+                msg = "No alarms"
+                bbox = draw.textbbox((0, 0), msg, font=self._font_medium)
+                text_w = bbox[2] - bbox[0]
+                draw.text(((self.WIDTH - text_w) // 2, 20), msg, font=self._font_medium, fill="white")
+                hint = "Set one on the web"
+                hint_w = draw.textbbox((0, 0), hint, font=self._font_tiny)[2]
+                draw.text(((self.WIDTH - hint_w) // 2, 40), hint, font=self._font_tiny, fill="white")
+                return
+
+            # Big time, centred (respect the 24h setting)
+            try:
+                from src.config import get_config
+
+                use_24h = get_config().time_format_24h
+            except Exception:
+                use_24h = False
+            time_str = format_alarm_time(alarm.hour, alarm.minute, use_24h)
+            bbox = draw.textbbox((0, 0), time_str, font=self._font_time)
+            text_w = bbox[2] - bbox[0]
+            draw.text(((self.WIDTH - text_w) // 2, 12), time_str, font=self._font_time, fill="white")
+
+            # Days + position, centred below the time
+            days_str = format_alarm_days(alarm.days)
+            sub = f"{days_str}  ({position} of {total})" if total > 1 else days_str
+            sub_w = draw.textbbox((0, 0), sub, font=self._font_tiny)[2]
+            draw.text(((self.WIDTH - sub_w) // 2, 40), sub, font=self._font_tiny, fill="white")
+
+            # Label, truncated to fit, centred if present
+            if alarm.label:
+                label = alarm.label
+                while label:
+                    label_w = draw.textbbox((0, 0), label, font=self._font_tiny)[2]
+                    if label_w <= self.WIDTH:
+                        break
+                    label = label[:-1]
+                if label != alarm.label:
+                    label = label[:-1] + "…"
+                label_w = draw.textbbox((0, 0), label, font=self._font_tiny)[2]
+                draw.text(((self.WIDTH - label_w) // 2, 50), label, font=self._font_tiny, fill="white")
+                return
+
+            # Button hints (only when there is no label to show)
+            draw.text((0, 55), "< -15", font=self._font_tiny, fill="white")
+            draw.text((88, 55), "+15 >", font=self._font_tiny, fill="white")
 
     def clear_message(self) -> None:
         """Clear message display and return to normal mode."""
