@@ -48,6 +48,12 @@
     <form action="{{ url_for('stop_music') }}" method="post">
         <button type="submit" class="btn btn-danger">Stop</button>
     </form>
+
+    <form action="{{ url_for('set_volume') }}" method="post" style="margin-top: 20px;">
+        <label for="volume" style="display: block; margin-bottom: 5px; color: #888;">Volume: {{ volume }}%</label>
+        <input type="range" id="volume" name="volume" min="0" max="100" value="{{ volume }}"
+               style="width: 80%;" onchange="this.form.submit()">
+    </form>
 </div>
 {% else %}
 <div class="card" style="text-align: center;">
