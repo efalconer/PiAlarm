@@ -126,6 +126,13 @@ class Display(ABC):
         pass
 
     @abstractmethod
+    def show_shutdown(self, seconds_remaining: int) -> None:
+        """Display the safe-shutdown screen. seconds_remaining is the
+        countdown (3, 2, 1) while the combo is held, or 0 for the
+        final "Shutting down…" screen once the hold completes."""
+        pass
+
+    @abstractmethod
     def show_next_alarm(
         self,
         alarm: "Alarm | None",
@@ -225,6 +232,17 @@ class ConsoleDisplay(Display):
         filled = int(volume * 20)
         bar = "#" * filled + "-" * (20 - filled)
         print(f"\n[Volume] Vol {pct}% [{bar}]", flush=True)
+
+    def show_shutdown(self, seconds_remaining: int) -> None:
+        """Display the safe-shutdown screen (console)."""
+        if seconds_remaining > 0:
+            print(
+                f"\n[Shutdown] Shutting down in {seconds_remaining}… "
+                "release a button to cancel",
+                flush=True,
+            )
+        else:
+            print("\n[Shutdown] Shutting down…", flush=True)
 
     def show_next_alarm(
         self,
@@ -930,6 +948,47 @@ class WaveshareOLED(Display):
             # Button hints
             draw.text((0, 55), "< Down", font=self._font_tiny, fill="white")
             draw.text((88, 55), "Up >", font=self._font_tiny, fill="white")
+
+    def show_shutdown(self, seconds_remaining: int) -> None:
+        """Display the safe-shutdown screen: header, big countdown
+        number (or "…" once the hold completes), and a hint that
+        releasing a button cancels."""
+        if not self._device:
+            return
+
+        from luma.core.render import canvas
+
+        with canvas(self._device) as draw:
+            draw.text((0, 0), "Shutting down", font=self._font_tiny, fill="white")
+            if seconds_remaining > 0:
+                big = str(seconds_remaining)
+                bbox = draw.textbbox((0, 0), big, font=self._font_time)
+                text_w = bbox[2] - bbox[0]
+                draw.text(
+                    ((self.WIDTH - text_w) // 2, 12),
+                    big,
+                    font=self._font_time,
+                    fill="white",
+                )
+                hint = "Release to cancel"
+            else:
+                msg = "…"
+                bbox = draw.textbbox((0, 0), msg, font=self._font_time)
+                text_w = bbox[2] - bbox[0]
+                draw.text(
+                    ((self.WIDTH - text_w) // 2, 12),
+                    msg,
+                    font=self._font_time,
+                    fill="white",
+                )
+                hint = "Powering off"
+            hint_w = draw.textbbox((0, 0), hint, font=self._font_tiny)[2]
+            draw.text(
+                ((self.WIDTH - hint_w) // 2, 55),
+                hint,
+                font=self._font_tiny,
+                fill="white",
+            )
 
     def show_next_alarm(
         self,
