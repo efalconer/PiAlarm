@@ -3,6 +3,7 @@
 import logging
 import math
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -38,6 +39,10 @@ ALARM_HOLD_TIME = 0.8
 ALARM_BUMP_MINUTES = 15
 ALARM_TIMEOUT_SECONDS = 10.0
 
+# Safe shutdown: hold Snooze + Dismiss together this long to power
+# the Pi off. Releasing either button before then cancels it.
+SHUTDOWN_HOLD_TIME = 3.0
+
 # Wi-Fi reset: hold Forecast + Messages together this long, in normal
 # clock mode only, to run the nmcli recovery sequence. Releasing
 # either button before then cancels it. How long the connected/failed
@@ -64,14 +69,6 @@ class PiAlarm:
         self._web_thread: threading.Thread | None = None
         self._audio_thread: threading.Thread | None = None
         self._time_thread: threading.Thread | None = None
-        self._wifi_thread: threading.Thread | None = None
-        self._wifi_lock = threading.Lock()
-        self._wifi_mode = False  # combo held, countdown on screen
-        self._wifi_until: float = 0
-        self._wifi_reset_running = False
-        self._wifi_status: str = "resetting"
-        self._wifi_ip: str | None = None
-        self._wifi_result_until: float = 0
         self._last_weather_update = 0
         self._last_alarm_check = -1
         self._forecast_page = 0  # 0=off, 1=hourly, 2=5-day
@@ -83,6 +80,18 @@ class PiAlarm:
         self._alarm_until: float = 0
         self._alarm_list: list = []
         self._alarm_index = 0
+        self._shutdown_mode = False
+        self._shutdown_until: float = 0
+        self._shutting_down = False
+        self._shutdown_invoked = False
+        self._wifi_thread: threading.Thread | None = None
+        self._wifi_lock = threading.Lock()
+        self._wifi_mode = False  # combo held, countdown on screen
+        self._wifi_until: float = 0
+        self._wifi_reset_running = False
+        self._wifi_status: str = "resetting"
+        self._wifi_ip: str | None = None
+        self._wifi_result_until: float = 0
         self._no_messages_until: float = 0
         self._review_mode = False
         self._review_messages: list = []
@@ -214,6 +223,18 @@ class PiAlarm:
             Button.SNOOZE, self._on_snooze_hold, hold_time=VOLUME_HOLD_TIME
         )
 
+        # Hold Snooze + Dismiss together for a safe OS shutdown. The
+        # combo is suppressed while an alarm is ringing (guard), so
+        # Snooze/Dismiss keep working for snooze/dismiss then.
+        self.button_handler.set_combo_hold_callback(
+            (Button.SNOOZE, Button.DISMISS),
+            on_start=self._on_shutdown_combo_start,
+            on_complete=self._on_shutdown_combo_complete,
+            on_cancel=self._on_shutdown_combo_cancel,
+            hold_time=SHUTDOWN_HOLD_TIME,
+            guard=lambda: not self.alarm_service.is_alarm_active,
+        )
+
         # Hold Forecast + Messages together to reset Wi-Fi. Normal
         # clock mode only: the guard blocks it in music mode (where
         # they skip tracks), in volume/alarm-nudge mode (where they
@@ -294,6 +315,104 @@ class PiAlarm:
             self._enter_volume_mode()
         else:
             self._enter_alarm_mode()
+
+    # --- Safe shutdown (Snooze + Dismiss held together) ---
+
+    def _shutdown_remaining(self) -> int:
+        """Whole seconds left on the shutdown countdown (3, 2, 1)."""
+        return max(0, math.ceil(self._shutdown_until - time.monotonic()))
+
+    def _update_shutdown_display(self) -> None:
+        """Draw the shutdown countdown screen."""
+        self.display.show_shutdown(self._shutdown_remaining())
+
+    def _on_shutdown_combo_start(self) -> None:
+        """Both shutdown buttons are held: clear any mode, show the
+        3-2-1 countdown, and wait. Releasing either button cancels
+        (via _on_shutdown_combo_cancel); completing the hold powers
+        the Pi off. Never starts while an alarm is ringing — the
+        combo guard already blocks that, and this re-checks."""
+        if self.alarm_service.is_alarm_active:
+            self.button_handler.abort_combo()
+            return
+        self._exit_volume_mode()
+        self._exit_alarm_mode()
+        self._forecast_page = 0
+        self._showing_message = False
+        self._no_messages_until = 0
+        self._review_mode = False
+        self._review_messages = []
+        self._review_index = 0
+        self.display.clear_message()
+        self._shutdown_mode = True
+        self._shutdown_until = time.monotonic() + SHUTDOWN_HOLD_TIME
+        logger.info("Shutdown combo started — hold both buttons 3s to power off")
+        self._update_shutdown_display()
+
+    def _on_shutdown_combo_cancel(self) -> None:
+        """A shutdown button was released before the hold finished:
+        cancel, clear the countdown, and return to the normal clock.
+        No snooze, dismiss, volume, or alarm-nudge side effects —
+        the button handler suppresses those for combo presses."""
+        if not self._shutdown_mode:
+            return
+        self._shutdown_mode = False
+        logger.info("Shutdown cancelled — button released before 3s")
+        self.display.clear_message()
+
+    def _on_shutdown_combo_complete(self) -> None:
+        """Both buttons held for the full 3s: show the final screen
+        and invoke a real OS poweroff. If the OS command fails, log
+        it and return to the normal clock instead of hanging on a
+        dead screen."""
+        if self._shutdown_invoked:
+            return
+        self._shutdown_mode = False
+        self._shutting_down = True
+        logger.info("Shutdown combo complete — powering off")
+        try:
+            self.display.show_shutdown(0)
+        except Exception as e:
+            logger.warning(f"Failed to draw final shutdown screen: {e}")
+        if self._invoke_os_shutdown():
+            self._shutdown_invoked = True
+            return
+        self._shutting_down = False
+        logger.error("OS shutdown command failed — returning to normal clock")
+        self.display.clear_message()
+
+    def _invoke_os_shutdown(self) -> bool:
+        """Invoke a real OS poweroff so the filesystem is synced
+        before power is cut. Tries `shutdown -h now`, then
+        `systemctl poweroff` if shutdown is unavailable. The service
+        runs as root, so no sudo is needed. Returns True if a command
+        was accepted (the system is going down, or the command is
+        still running past its timeout), False if every attempt
+        failed."""
+        for cmd in (["shutdown", "-h", "now"], ["systemctl", "poweroff"]):
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=15
+                )
+            except FileNotFoundError:
+                logger.warning(f"Shutdown command not found: {cmd[0]}")
+                continue
+            except subprocess.TimeoutExpired:
+                # The command is still running past 15s — the system
+                # is almost certainly shutting down already.
+                logger.info(f"OS shutdown invoked via {' '.join(cmd)} (timed out waiting)")
+                return True
+            except Exception as e:
+                logger.warning(f"Shutdown via {' '.join(cmd)} failed: {e}")
+                continue
+            if result.returncode == 0:
+                logger.info(f"OS shutdown invoked via {' '.join(cmd)}")
+                return True
+            logger.warning(
+                f"Shutdown via {' '.join(cmd)} failed "
+                f"(rc={result.returncode}): {result.stderr.strip()}"
+            )
+        return False
 
     # --- Wi-Fi reset (Forecast + Messages held together) ---
 
@@ -725,6 +844,21 @@ class PiAlarm:
 
     def _update_display(self) -> None:
         """Update display with current data."""
+        # Shutdown countdown takes priority over the normal clock,
+        # but never over a ringing alarm: if an alarm starts while
+        # the combo is held, abort the shutdown and let the alarm
+        # through. Once the OS shutdown is invoked, hold the final
+        # screen and draw nothing else.
+        if self._shutting_down:
+            return
+        if self._shutdown_mode:
+            if self.alarm_service.is_alarm_active:
+                self.button_handler.abort_combo()
+                self._shutdown_mode = False
+                self.display.clear_message()
+            else:
+                self._update_shutdown_display()
+                return
         # Wi-Fi reset countdown / running / result takes priority over
         # the normal clock, but never over a ringing alarm: if an
         # alarm starts while the combo is held or the reset is

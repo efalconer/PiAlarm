@@ -52,13 +52,13 @@ class ButtonHandler:
         self._hold_fired: dict[Button, bool] = {}
         self._hold_stop: dict[Button, threading.Event] = {}
         self._pressed: set[Button] = set()
-        # Two-button combo holds (e.g. Forecast + Messages = Wi-Fi
-        # reset, Snooze + Dismiss = safe shutdown). Several combos may
-        # be registered at once, each with its own state, so a second
-        # combo never overwrites the first. While a combo is in
-        # progress, the individual holds of its buttons must not fire
-        # and neither button's short press may fire on release — a
-        # cancelled combo is a complete no-op.
+        # Two-button combo holds (e.g. Snooze + Dismiss = safe
+        # shutdown, Forecast + Messages = Wi-Fi reset). Several
+        # combos may be registered at once, each with its own state,
+        # so a second combo never overwrites the first. While a combo
+        # is in progress, the individual holds of its buttons must
+        # not fire and neither button's short press may fire on
+        # release — a cancelled combo is a complete no-op.
         # key: frozenset(buttons) -> state dict
         self._combos: dict[frozenset, dict] = {}
         # Buttons currently suppressed because they belong to a combo
@@ -144,8 +144,8 @@ class ButtonHandler:
         any of them is released first. `guard`, if given, is checked
         when the combo would start — returning False means the combo
         does not start at all and the buttons behave individually
-        (used to forbid Wi-Fi reset in music/volume/alarm-nudge mode
-        or while an alarm is ringing).
+        (used to forbid shutdown while an alarm is ringing, or
+        Wi-Fi reset in music/volume/alarm-nudge mode).
 
         Several combos may be registered; each keeps its own state.
         While a combo is in progress, the individual hold callbacks
@@ -302,10 +302,10 @@ class ButtonHandler:
                     return
                 # A combo involving this button is in progress (e.g. the
                 # other combo button was pressed while this one was held):
-                # the individual hold must not fire — no forecast page
-                # or message while a Wi-Fi reset countdown is up.
-                # Mark the hold as fired so the release stays a no-op,
-                # then just wait for the release.
+                # the individual hold must not fire — no volume,
+                # alarm-nudge, forecast or message while a combo
+                # countdown is up. Mark the hold as fired so the
+                # release stays a no-op, then just wait for the release.
                 if self._in_active_combo(button):
                     self._hold_fired[button] = True
                     combo_suppressed = True
@@ -331,7 +331,8 @@ class ButtonHandler:
     def _on_button_released(self, button: Button) -> None:
         """Handle release: short press only if the hold never fired
         and the button was not part of a combo hold (a cancelled
-        combo is a complete no-op — no forecast, no message)."""
+        combo is a complete no-op — no snooze, no dismiss, no
+        forecast, no message)."""
         with self._lock:
             stop_event = self._hold_stop.get(button)
             if stop_event is not None:
